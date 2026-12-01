@@ -38,7 +38,7 @@ class BlinkyManager(
         //
         // Note, that in this implementation the profile is installed before creating the connection,
         // but these can be swapped.
-        val ledButtonProfile = LedButtonProfileImpl(context, block)
+        val ledButtonProfile = LedButtonProfileImpl(block)
         peripheral.profile(ledButtonProfile)
 
         // Initiate connection, if not connected already.

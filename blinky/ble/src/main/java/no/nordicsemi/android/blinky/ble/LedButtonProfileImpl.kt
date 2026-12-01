@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import no.nordicsemi.android.blinky.spec.Blinky
 import no.nordicsemi.android.blinky.spec.BlinkySpec
@@ -24,16 +25,14 @@ import no.nordicsemi.kotlin.ble.client.exception.InvalidAttributeException
 import no.nordicsemi.kotlin.ble.client.exception.OperationFailedException
 import no.nordicsemi.kotlin.ble.core.exception.BluetoothException
 import timber.log.Timber
-import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.resume
 
 /**
  * Implementation of the [Blinky.State] interface for the LED Button Service (LBS).
  *
- * @param context The coroutine context in which the initial state is read and observed.
  * @param onReady A callback called when the profile is initialized.
  */
 internal class LedButtonProfileImpl(
-    private val context: CoroutineContext,
     private val onReady: suspend CoroutineScope.(Blinky.State) -> Unit,
 ): Profile.Simple(
     serviceUuid = BlinkySpec.SERVICE_UUID,
@@ -122,15 +121,13 @@ internal class LedButtonProfileImpl(
     }
 
     override suspend fun CoroutineScope.initialize(peripheral: Peripheral<*, *>) {
-        // Read the initial state of the LED and Button and start the collectors in
-        // a separate coroutine.
-        launch(context) {
-            readLed()
-            readButton()
-            initLedStateCollector()
-            initButtonStateCollector()
-        }
-        // Notify the app, that the profile is ready.
+        readLed()
+        readButton()
+        initLedStateCollector()
+        initButtonStateCollector()
+
+        // Notify the app, that the profile is ready, when the initial state is known and
+        // the Button notifications are enabled.
         onReady(this@LedButtonProfileImpl)
     }
 
@@ -156,7 +153,6 @@ internal class LedButtonProfileImpl(
         } catch (e: BluetoothException) {
             // Other errors.
             Timber.e(e, "Reading LED characteristic failed")
-            throw e
         }
     }
 
@@ -179,7 +175,6 @@ internal class LedButtonProfileImpl(
             Timber.w("Reading button characteristic failed: ${e.message}")
         } catch (e: BluetoothException) {
             Timber.e(e, "Reading button characteristic failed: ${e.message}")
-            throw e
         }
     }
 
@@ -189,7 +184,7 @@ internal class LedButtonProfileImpl(
      * Whenever the state of the [led] flow changes, a remote device is updated by writing to
      * the characteristic.
      */
-    private fun CoroutineScope.initLedStateCollector() {
+    private  fun CoroutineScope.initLedStateCollector() {
         launch {
             // Whenever the value changes, write the value to the characteristic.
             led.collect { value ->
@@ -212,11 +207,14 @@ internal class LedButtonProfileImpl(
     /**
      * Initializes the observer of the Button characteristic that will emit updates to the
      * [button] flow.
+     *
+     * Suspends until the notifications are enabled, or until subscribing has failed.
      */
-    private fun CoroutineScope.initButtonStateCollector() {
+    private suspend fun CoroutineScope.initButtonStateCollector() = suspendCancellableCoroutine { continuation ->
         launch {
             try {
-                buttonCharacteristic.subscribe()
+                buttonCharacteristic
+                    .subscribe { continuation.resume(Unit) }
                     .collect { value -> _button.update { value.state } }
             } catch (_: InvalidAttributeException) {
                 // This exception is thrown when the device disconnects, or invalidates services.
@@ -226,6 +224,11 @@ internal class LedButtonProfileImpl(
             } catch (e: BluetoothException) {
                 // Other errors.
                 Timber.e("Subscribing to button characteristic failed: ${e.message}")
+            } finally {
+                // Don't keep the app waiting if subscribing has failed.
+                if (continuation.isActive) {
+                    continuation.resume(Unit)
+                }
             }
         }
     }

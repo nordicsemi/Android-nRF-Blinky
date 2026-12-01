@@ -1,24 +1,27 @@
 package no.nordicsemi.android.blinky.di
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.stateIn
 import no.nordicsemi.android.blinky.spec.BlinkySpec
 import no.nordicsemi.kotlin.ble.client.mock.ConnectionResult
 import no.nordicsemi.kotlin.ble.client.mock.DisconnectionReason
 import no.nordicsemi.kotlin.ble.client.mock.MockPeripheral
+import no.nordicsemi.kotlin.ble.client.mock.MockPeripheralServer
 import no.nordicsemi.kotlin.ble.client.mock.PeripheralSpec
 import no.nordicsemi.kotlin.ble.client.mock.PeripheralSpecEventHandler
 import no.nordicsemi.kotlin.ble.client.mock.Proximity
-import no.nordicsemi.kotlin.ble.client.mock.ReadResponse
 import no.nordicsemi.kotlin.ble.client.mock.ServiceDiscoveryResult
-import no.nordicsemi.kotlin.ble.client.mock.WriteResponse
-import no.nordicsemi.kotlin.ble.client.mock.internal.MockRemoteCharacteristic
 import no.nordicsemi.kotlin.ble.core.Bluetooth5AdvertisingSetParameters
 import no.nordicsemi.kotlin.ble.core.CharacteristicProperty
 import no.nordicsemi.kotlin.ble.core.LegacyAdvertisingSetParameters
-import no.nordicsemi.kotlin.ble.core.OperationStatus
 import no.nordicsemi.kotlin.ble.core.Permission
 import no.nordicsemi.kotlin.ble.core.PrimaryPhy
 import no.nordicsemi.kotlin.ble.core.and
@@ -35,8 +38,8 @@ import kotlin.uuid.Uuid
 interface BlinkyState {
     /** Current state of the LED. */
     val led: StateFlow<Boolean>
-    /** The current state of the Button. */
-    var buttonState: Boolean
+    /** The current state of the Button. Changing it notifies the client subscribed to the Button. */
+    val buttonState: MutableStateFlow<Boolean>
 }
 
 /** State of the Blinky device. */
@@ -49,6 +52,12 @@ val blinkyState: BlinkyState = BlinkyImpl
  * (LED Button Service) from Nordic SDK.
  *
  * The device has one characteristic for the Button (read/notify) and one for the LED (read/write).
+ * They are hosted by a GATT server of the simulated peripheral, which answers the requests of
+ * the client using the values of the characteristics. The state of the device follows them:
+ * writing the LED characteristic switches the LED, and changing the button state updates
+ * the Button characteristic, which notifies the subscribed client.
+ *
+ * The event handler is responsible only for the events which do not concern the GATT server.
  */
 private object BlinkyImpl: PeripheralSpecEventHandler, BlinkyState {
     /** Checks whether the byte array represents "ON" state. */
@@ -57,23 +66,51 @@ private object BlinkyImpl: PeripheralSpecEventHandler, BlinkyState {
     private fun Boolean.toBytes(): ByteArray =
         if (this) byteArrayOf(0x01) else byteArrayOf(0x00)
 
-    /** Handle of the Button characteristic. */
-    var buttonHandle: Int? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
 
-    /** Handle of the LED characteristic. */
-    var ledHandle: Int? = null
+    /** The GATT server of the simulated Blinky, with the LED Button Service. */
+    val server = MockPeripheralServer(scope) {
+        GenericAccessService()
+        GenericAttributeService()
+        // Add LED Button Service (Blinky)
+        Service(uuid = BlinkySpec.SERVICE_UUID) {
+            Characteristic(
+                uuid = BlinkySpec.BUTTON_CHARACTERISTIC_UUID,
+                properties = CharacteristicProperty.READ and CharacteristicProperty.NOTIFY,
+                permission = Permission.READ,
+            )
+            Characteristic(
+                uuid = BlinkySpec.LED_CHARACTERISTIC_UUID,
+                properties = CharacteristicProperty.READ and CharacteristicProperty.WRITE,
+                permissions = Permission.READ and Permission.WRITE,
+            )
+        }
+    }
+
+    private val lbs = server.services.value.first { it.uuid == BlinkySpec.SERVICE_UUID }
+    private val buttonCharacteristic = lbs.characteristics.first { it.uuid == BlinkySpec.BUTTON_CHARACTERISTIC_UUID }
+    private val ledCharacteristic = lbs.characteristics.first { it.uuid == BlinkySpec.LED_CHARACTERISTIC_UUID }
 
     // State
-    private val _ledState = MutableStateFlow(false)
-    override val led = _ledState.asStateFlow()
-    override var buttonState = false
-        set(value) {
-            field = value
-            Timber.i("[Blinky] Button pressed: $value")
-            buttonHandle?.let { handle ->
-                blinky.simulateValueUpdate(handle, value.toBytes())
+    override val led: StateFlow<Boolean> = ledCharacteristic.value
+        .map { it.isOn() }
+        .stateIn(scope, SharingStarted.Eagerly, initialValue = false)
+    override val buttonState = MutableStateFlow(false)
+
+    init {
+        buttonCharacteristic.setValue(false.toBytes())
+        ledCharacteristic.setValue(false.toBytes())
+        // Pressing the button notifies the client which subscribed to the Button characteristic.
+        buttonState
+            .onEach {
+                Timber.i("[Blinky] Button pressed: $it")
+                buttonCharacteristic.update(it.toBytes())
             }
-        }
+            .launchIn(scope)
+        ledCharacteristic.writes
+            .onEach { Timber.i("[Blinky] LED ${if (it.value.isOn()) "ON" else "OFF"}") }
+            .launchIn(scope)
+    }
 
     // Event handlers implementation
 
@@ -88,8 +125,8 @@ private object BlinkyImpl: PeripheralSpecEventHandler, BlinkyState {
 
     override fun onReset(peripheral: MockPeripheral) {
         Timber.i("[Blinky] --- Booting up ---")
-        _ledState.update { false }
-        buttonState = false
+        ledCharacteristic.setValue(false.toBytes())
+        buttonState.value = false
     }
 
     override fun onServiceDiscoveryRequest(
@@ -99,35 +136,6 @@ private object BlinkyImpl: PeripheralSpecEventHandler, BlinkyState {
         Timber.i("[Blinky] Service discovery requested for UUIDs: $uuids")
         return super.onServiceDiscoveryRequest(peripheral, uuids)
     }
-
-    override fun onWriteRequest(
-        peripheral: MockPeripheral,
-        characteristic: MockRemoteCharacteristic,
-        value: ByteArray
-    ): WriteResponse {
-        val on = value.isOn()
-        _ledState.update { on }
-        Timber.i("[Blinky] LED ${if (on) "ON" else "OFF"}")
-        return WriteResponse.Success
-    }
-
-    override fun onWriteCommand(
-        peripheral: MockPeripheral,
-        characteristic: MockRemoteCharacteristic,
-        value: ByteArray,
-    ) {
-        val _ = onWriteRequest(peripheral, characteristic, value)
-    }
-
-    override fun onReadRequest(
-        peripheral: MockPeripheral,
-        characteristic: MockRemoteCharacteristic,
-    ): ReadResponse =
-        when (characteristic.instanceId) {
-            buttonHandle -> ReadResponse.Success(buttonState.toBytes())
-            ledHandle -> ReadResponse.Success(led.value.toBytes())
-            else -> ReadResponse.Failure(OperationStatus.ReadNotPermitted)
-        }
 }
 
 /** Definition of the Blinky device. */
@@ -151,42 +159,25 @@ val blinky = PeripheralSpec
             CompleteLocalName("Mock_LBS")
             ServiceUuid(BlinkySpec.SERVICE_UUID)
         }
-        // Define it as connectable and set up the event handler and GATT table.
+        // Define it as connectable and set up the event handler and the GATT server.
         connectable(
             // Note:
             // The advertised name can be different from the device name.
             name = "Mock_LBS",
             maxAttMtu = 247,
             maxL2capMtu = 251,
-            // Event handler is responsible for handling GATT requests.
+            // The event handler handles the events other than the GATT requests.
             eventHandler = BlinkyImpl,
+            // The GATT server answers the GATT requests, using the values of its characteristics.
+            server = BlinkyImpl.server,
             // Note:
-            // Uncommenting this line switches to a different "connectable" method, which
-            // makes the peripheral "cached" (there's additional param "cachedServices" to provide).
-            // In that case, the mock impl assumes, that the peripheral was connected before
-            // and services were cached, i.e. the Device Name was read. Hence, the scanner
-            // will switch from "Nordic_LBS" to "Nordic_Blinky".
+            // Setting "isBonded" or "isServiceCached" makes the peripheral "known": the mock
+            // impl assumes, that the peripheral was connected before and services were cached,
+            // i.e. the Device Name was read. Hence, the scanner will switch from "Nordic_LBS"
+            // to "Nordic_Blinky".
             //
             // isBonded = false,
-        ) {
-            GenericAccessService()
-            GenericAttributeService()
-            // Add LED Button Service (Blinky)
-            Service(
-                uuid = BlinkySpec.SERVICE_UUID,
-            ) {
-                BlinkyImpl.buttonHandle = Characteristic(
-                    uuid = BlinkySpec.BUTTON_CHARACTERISTIC_UUID,
-                    properties = CharacteristicProperty.READ and CharacteristicProperty.NOTIFY,
-                    permission = Permission.READ,
-                )
-                BlinkyImpl.ledHandle = Characteristic(
-                    uuid = BlinkySpec.LED_CHARACTERISTIC_UUID,
-                    properties = CharacteristicProperty.READ and CharacteristicProperty.WRITE,
-                    permissions = Permission.READ and Permission.WRITE,
-                )
-            }
-        }
+        )
     }
 
 /**

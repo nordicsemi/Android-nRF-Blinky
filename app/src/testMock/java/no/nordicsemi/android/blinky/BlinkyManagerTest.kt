@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import no.nordicsemi.android.blinky.ble.BlinkyManager
 import no.nordicsemi.android.blinky.di.beacon
 import no.nordicsemi.android.blinky.di.blinky
@@ -43,7 +44,7 @@ class BlinkyManagerTest {
     @Before
     fun setUp() {
         // The simulated Blinky is a singleton, make sure each test starts from the same state.
-        blinkyState.buttonState = false
+        blinkyState.buttonState.value = false
     }
 
     /** Creates the central manager with simulated peripherals, running in the test's background. */
@@ -104,9 +105,6 @@ class BlinkyManagerTest {
 
     @Test
     fun ledOn_writesToPeripheral() = withBlinky { state ->
-        // The profile reads the initial LED state in the background after it is ready, which
-        // would overwrite a value set immediately.
-        delay(INIT_TIME)
         state.led.value = true
         blinkyState.led.first { it }
 
@@ -116,24 +114,24 @@ class BlinkyManagerTest {
 
     @Test
     fun buttonState_isReceivedFromPeripheral() = withBlinky { state ->
-        blinkyState.buttonState = true
+        blinkyState.buttonState.value = true
         state.button.first { it }
 
-        blinkyState.buttonState = false
+        blinkyState.buttonState.value = false
         state.button.first { !it }
     }
 
     @Test
     fun buttonClick_emitsPressedEvent() = withBlinky { state ->
         val pressed = async { state.buttonPressed.first() }
-        // Give the collector time to subscribe.
-        delay(INIT_TIME)
+        // Let the collector start.
+        yield()
 
         // The button state is a StateFlow, so a press and release in the same instant would be
         // conflated. A real click takes some time.
-        blinkyState.buttonState = true
+        blinkyState.buttonState.value = true
         delay(100.milliseconds)
-        blinkyState.buttonState = false
+        blinkyState.buttonState.value = false
 
         assertEquals(Unit, pressed.await())
     }
@@ -141,9 +139,10 @@ class BlinkyManagerTest {
     @Test
     fun buttonHold_emitsLongPressedEvent() = withBlinky { state ->
         val longPressed = async { state.buttonLongPressed.first() }
-        delay(INIT_TIME)
+        // Let the collector start.
+        yield()
 
-        blinkyState.buttonState = true
+        blinkyState.buttonState.value = true
 
         assertEquals(Unit, longPressed.await())
     }
@@ -160,8 +159,5 @@ class BlinkyManagerTest {
     private companion object {
         const val BLINKY_ID = "AA:BB:CC:DD:EE:FF"
         const val HRM_ID = "01:23:45:67:89:AB"
-
-        /** Time given to the profile to read the initial state and subscribe. */
-        val INIT_TIME = 500.milliseconds
     }
 }
