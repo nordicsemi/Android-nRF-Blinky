@@ -103,13 +103,13 @@ class BlinkyManagerTest {
     }
 
     @Test
-    fun initialState() = withBlinky { state ->
+    fun `the LED and the Button are off initially`() = withBlinky { state ->
         assertFalse(state.led.value)
         assertFalse(state.button.value)
     }
 
     @Test
-    fun ledOn_writesToPeripheral() = withBlinky { state ->
+    fun `the LED state is written to the peripheral`() = withBlinky { state ->
         state.led.value = true
         blinkyState.led.first { it }
 
@@ -118,7 +118,7 @@ class BlinkyManagerTest {
     }
 
     @Test
-    fun buttonState_isReceivedFromPeripheral() = withBlinky { state ->
+    fun `the Button state is received from the peripheral`() = withBlinky { state ->
         blinkyState.buttonState.value = true
         state.button.first { it }
 
@@ -127,7 +127,7 @@ class BlinkyManagerTest {
     }
 
     @Test
-    fun buttonClick_emitsPressedEvent() = withBlinky { state ->
+    fun `a button click emits the pressed event`() = withBlinky { state ->
         val pressed = async { state.buttonPressed.first() }
         // Let the collector start.
         yield()
@@ -142,7 +142,7 @@ class BlinkyManagerTest {
     }
 
     @Test
-    fun buttonHold_emitsLongPressedEvent() = withBlinky { state ->
+    fun `holding the button emits the long pressed event`() = withBlinky { state ->
         val longPressed = async { state.buttonLongPressed.first() }
         // Let the collector start.
         yield()
@@ -184,7 +184,7 @@ class BlinkyManagerTest {
     }
 
     @Test
-    fun deviceWithoutLbs_isNotSupported() = runTest {
+    fun `a device without the LED Button Service is not supported`() = runTest {
         createCentralManager()
 
         assertFailsWith<BlinkyException.NotSupported> {
