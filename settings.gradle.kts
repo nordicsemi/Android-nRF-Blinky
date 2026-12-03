@@ -17,11 +17,11 @@ dependencyResolutionManagement {
     versionCatalogs {
         // Link: https://github.com/nordicsemi/Nordic-Gradle-Plugins
         create("libs") {
-            from("no.nordicsemi.gradle:version-catalog:3.3.1-1")
+            from("no.nordicsemi.gradle:version-catalog:3.4")
         }
         // Link: https://github.com/nordicsemi/Nordic-Version-Catalog
         create("nordic") {
-            from("no.nordicsemi.gradle:nordic-version-catalog:2026.11.01")
+            from("no.nordicsemi.gradle:nordic-version-catalog:2026.12.00")
         }
     }
 }

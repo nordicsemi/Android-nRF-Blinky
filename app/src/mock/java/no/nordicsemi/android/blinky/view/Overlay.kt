@@ -144,7 +144,7 @@ private fun MockControls() {
             ) {
                 DevKitLed(on = isLedOn)
                 DevKitButton(
-                    onStateChanged = { blinkyState.buttonState = it },
+                    onStateChanged = { blinkyState.buttonState.value = it },
                 )
             }
         }
